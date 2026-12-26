@@ -173,11 +173,6 @@ class MainActivity : Activity() {
                 startActivity(Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT, Uri.parse("package:$packageName")))
             }
         }
-        if (!Settings.canDrawOverlays(this)) {
-            fix("Uses extra battery") {
-                startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
-            }
-        }
         fixes.visibility = if (fixes.childCount == 0) View.GONE else View.VISIBLE
     }
 

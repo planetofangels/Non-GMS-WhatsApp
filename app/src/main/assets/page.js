@@ -120,6 +120,30 @@
     } catch (e) { report('catchUp', e); }
   }
 
+  // WhatsApp's "responsive tracker" (page freeze and crash telemetry) runs its own worker at 20 Hz
+  // and messages it and the service worker several times a second. Keep it from starting.
+  try {
+    const timer = window.setTimeout.bind(window);
+    let tries = 0;
+    const hook = () => {
+      if (typeof window.requireLazy !== 'function') {
+        if (++tries < 600) timer(hook, 50); else send({ t: 'tracker', state: 'no loader' });
+        return;
+      }
+      window.requireLazy(['RSTWebWorkerClientMainThreadImpl', 'ResponsiveTrackerMainThread'], (client, tracker) => {
+        try {
+          const proto = client && client.prototype;
+          if (!proto || typeof proto.startRSTFromMainThread !== 'function') { send({ t: 'tracker', state: 'changed' }); return; }
+          // stopping it halfway would look like a frozen page to its worker
+          if (tracker && tracker.$1 != null) { send({ t: 'tracker', state: 'already running' }); return; }
+          proto.startRSTFromMainThread = function startRSTFromMainThread() {};
+          send({ t: 'tracker', state: 'off' });
+        } catch (e) { report('tracker', e); }
+      });
+    };
+    hook();
+  } catch (e) { report('tracker', e); }
+
   let visible = false;
   try {
     replaceGetter(Document.prototype, 'visibilityState', function () { return visible ? 'visible' : 'hidden'; });
@@ -296,7 +320,7 @@
       ws.addEventListener('error', () => send({ t: 'ws', ev: 'error', id }));
       ws.addEventListener('message', () => {
         const now = Date.now();
-        if (now - lastFrame < 2000) return;
+        if (now - lastFrame < 1000) return;
         lastFrame = now;
         send({ t: 'ws', ev: 'frame', id });
 

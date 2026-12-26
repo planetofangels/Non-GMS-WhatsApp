@@ -13,6 +13,8 @@ import android.net.NetworkRequest
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.net.TrafficStats
+import android.os.Process
 import android.os.PowerManager
 import android.os.SystemClock
 import lolz.planetofangels.whatspush.Prefs
@@ -63,6 +65,23 @@ class WaService : Service(), WebHost.Listener {
     private var framesSinceCheckup = 0
     private var closesSinceCheckup = 0
     private var caughtUpSinceCheckup = 0
+    private var staleLocksSinceCheckup = 0
+    private var lastFrameAt = 0L
+    private var heldSince = 0L
+    private var heldMsSinceCheckup = 0L
+
+    // elapsedRealtime the work lock may be held until; Android's own timeout runs on uptime,
+    // which stops while the phone sleeps, so a lock that failed to keep it awake could stay "held"
+    private var leaseUntil = 0L
+    private val releaseLease = Runnable { releaseIfExpired() }
+
+    private var lastRx = -1L
+    private var lastTx = -1L
+    private var lastCpuMs = -1L
+    private var lastCheckupAt = 0L
+
+    private var lastRendererGoneAt = 0L
+    private var rendererDelayMs = RECREATE_DELAY_MS
 
     override fun onCreate() {
         super.onCreate()
@@ -129,6 +148,7 @@ class WaService : Service(), WebHost.Listener {
             alarms().cancel(watchdogIntent(this))
         }
         web.destroy()
+        main.removeCallbacks(releaseLease)
         if (workLock.isHeld) workLock.release()
         if (holdLock.isHeld) holdLock.release()
         AppLog.info("Service destroyed")
@@ -140,6 +160,7 @@ class WaService : Service(), WebHost.Listener {
 
     fun onKeepalive() {
         keepalivesSinceCheckup++
+        releaseIfExpired()
         if (!online) {
             scheduleKeepalive()
             return
@@ -156,6 +177,7 @@ class WaService : Service(), WebHost.Listener {
     }
 
     private fun checkup() {
+        releaseIfExpired()
         applyPowerMode()
         scheduleWatchdog()
         scheduleKeepalive()
@@ -164,13 +186,16 @@ class WaService : Service(), WebHost.Listener {
             "Checkup: ${health.status}, keepalive ${keepalive.intervalSec}s, " +
                 "wakes $keepalivesSinceCheckup, page reports $reportsSinceCheckup, " +
                 "frames $framesSinceCheckup, closes $closesSinceCheckup, timers caught up $caughtUpSinceCheckup, " +
-                "last frame ${health.lastFrameAgeMs?.div(1000)?.toString()?.plus("s ago") ?: "never"}",
+                "last frame ${health.lastFrameAgeMs?.div(1000)?.toString()?.plus("s ago") ?: "never"}" +
+                usageSinceCheckup(),
         )
+        web.takeRequestStats()?.let { AppLog.info("Requests: $it") }
         keepalivesSinceCheckup = 0
         reportsSinceCheckup = 0
         framesSinceCheckup = 0
         closesSinceCheckup = 0
         caughtUpSinceCheckup = 0
+        staleLocksSinceCheckup = 0
         if (web.supported && web.webView == null) recreateWebView("missing on checkup")
 
         val silentFor = clock() - lastPageMessageAt
@@ -189,6 +214,7 @@ class WaService : Service(), WebHost.Listener {
             "state" -> onPageState(msg)
             "notify" -> {
                 awake(DELIVERY_LEASE_MS)
+                if (lastFrameAt != 0L) AppLog.info("Notification ${clock() - lastFrameAt} ms after the last data")
                 unread.onPageNotification()
                 notifier.clearNotificationsBroken()
                 if (msg.optBoolean("call")) {
@@ -202,6 +228,7 @@ class WaService : Service(), WebHost.Listener {
                 if (notifier.isRinging(tag)) notifier.endCall(tag) else notifier.cancelConversation(tag)
             }
             "ws" -> onSocket(msg.optString("ev"), msg.optInt("id"), msg.optInt("code"))
+            "tracker" -> AppLog.info("WhatsApp's freeze tracker: ${msg.optString("state")}")
             "caughtUp" -> caughtUpSinceCheckup += msg.optInt("n")
             "error" -> AppLog.warn("Page script: ${msg.optString("what")}: ${msg.optString("msg")}")
         }
@@ -228,7 +255,14 @@ class WaService : Service(), WebHost.Listener {
         AppLog.warn(if (crashed) "WebView renderer crashed" else "WebView renderer was killed (memory)")
         health.onRendererGone()
         linked = false
-        recreateWebView("renderer gone", delayMs = RECREATE_DELAY_MS)
+        val now = clock()
+        rendererDelayMs = if (lastRendererGoneAt != 0L && now - lastRendererGoneAt < RENDERER_REPEAT_MS) {
+            (rendererDelayMs * 2).coerceAtMost(RENDERER_MAX_DELAY_MS)
+        } else {
+            RECREATE_DELAY_MS
+        }
+        lastRendererGoneAt = now
+        recreateWebView("renderer gone", delayMs = rendererDelayMs, waitForMemory = !crashed)
     }
 
     fun refreshChecks() {
@@ -285,10 +319,14 @@ class WaService : Service(), WebHost.Listener {
 
     private fun onSocket(event: String, id: Int, code: Int) {
         when (event) {
-            "new", "close", "error" -> awake(SOCKET_LEASE_MS)
+            // without a network the page retries all night, which must not keep the phone awake
+            "new", "close", "error" -> if (online) awake(SOCKET_LEASE_MS)
             "frame" -> awake(FRAME_LEASE_MS)
         }
-        if (event == "frame") framesSinceCheckup++
+        if (event == "frame") {
+            framesSinceCheckup++
+            lastFrameAt = clock()
+        }
         if (event == "close") closesSinceCheckup++
         val wasFresh = health.connectionFresh
         health.onSocket(event, id)
@@ -338,17 +376,38 @@ class WaService : Service(), WebHost.Listener {
         if (web.webView == null) recreateWebView(why) else web.reload()
     }
 
-    private fun recreateWebView(why: String, delayMs: Long = 0) {
+    private fun recreateWebView(why: String, delayMs: Long = 0, waitForMemory: Boolean = false) {
         if (recreatePending) return
         recreatePending = true
-        awake(delayMs + RELOAD_LEASE_MS)
-        main.postDelayed({
+        val startedAt = clock()
+        lateinit var attempt: Runnable
+        attempt = Runnable {
+            // while the system is short on memory (e.g. compiling a newly installed app) a new
+            // renderer would just be killed again; wait it out, up to a limit
+            if (waitForMemory && lowMemory() && clock() - startedAt < MEMORY_WAIT_MAX_MS) {
+                main.postDelayed(attempt, MEMORY_POLL_MS)
+                return@Runnable
+            }
             recreatePending = false
+            awake(RELOAD_LEASE_MS)
             AppLog.info("Creating WebView ($why)")
             web.destroy()
             web.create()
             notifyUi()
-        }, delayMs)
+        }
+        if (delayMs > 0) {
+            // short waits keep the phone awake; longer ones rely on the keepalive alarm waking it
+            if (delayMs <= SHORT_WAIT_MS) awake(delayMs + RELOAD_LEASE_MS)
+            main.postDelayed(attempt, delayMs)
+        } else {
+            attempt.run()
+        }
+    }
+
+    private fun lowMemory(): Boolean {
+        val info = android.app.ActivityManager.MemoryInfo()
+        getSystemService(android.app.ActivityManager::class.java).getMemoryInfo(info)
+        return info.lowMemory
     }
 
     fun statusText(status: Status = health.status): String = when (status) {
@@ -424,7 +483,49 @@ class WaService : Service(), WebHost.Listener {
 
     private fun awake(ms: Long) {
         if (holdLock.isHeld) return
-        workLock.acquire(ms)
+        val now = SystemClock.elapsedRealtime()
+        val until = now + ms.coerceIn(0L, MAX_LEASE_MS)
+        if (workLock.isHeld && until <= leaseUntil) return
+        if (!workLock.isHeld) heldSince = now
+        leaseUntil = maxOf(leaseUntil, until)
+        workLock.acquire(leaseUntil - now + LEASE_SLACK_MS)
+        main.removeCallbacks(releaseLease)
+        main.postDelayed(releaseLease, leaseUntil - now)
+    }
+
+    private fun releaseIfExpired() {
+        if (!workLock.isHeld) return
+        val now = SystemClock.elapsedRealtime()
+        if (now < leaseUntil) {
+            main.removeCallbacks(releaseLease)
+            main.postDelayed(releaseLease, leaseUntil - now)
+            return
+        }
+        if (now - leaseUntil > STALE_LEASE_MS) {
+            staleLocksSinceCheckup++
+            AppLog.warn("Wake lock outlived its lease by ${(now - leaseUntil) / 1000}s; released")
+        }
+        heldMsSinceCheckup += now - heldSince
+        runCatching { workLock.release() }
+    }
+
+    private fun usageSinceCheckup(): String {
+        val now = clock()
+        val rx = TrafficStats.getUidRxBytes(Process.myUid())
+        val tx = TrafficStats.getUidTxBytes(Process.myUid())
+        val cpu = Process.getElapsedCpuTime()
+        val out = StringBuilder()
+        if (lastCheckupAt != 0L && lastRx >= 0 && rx >= lastRx) {
+            val min = ((now - lastCheckupAt) / 60_000.0).coerceAtLeast(0.01)
+            out.append(", in ${(rx - lastRx) / 1024} KB out ${(tx - lastTx) / 1024} KB")
+            out.append(", app CPU ${"%.2f".format((cpu - lastCpuMs) / 1000.0 / min)} s/min")
+        }
+        out.append(", app memory ${android.os.Debug.getPss() / 1024} MB")
+        out.append(", kept awake ${heldMsSinceCheckup / 1000}s")
+        heldMsSinceCheckup = 0L
+        if (staleLocksSinceCheckup > 0) out.append(", stale wake locks $staleLocksSinceCheckup")
+        lastRx = rx; lastTx = tx; lastCpuMs = cpu; lastCheckupAt = now
+        return out.toString()
     }
 
     private fun applyPowerMode() {
@@ -477,7 +578,8 @@ class WaService : Service(), WebHost.Listener {
 
         private const val KEEPALIVE_LEASE_MS = 3_000L
         private const val PROBE_SETTLE_MS = 1_500L
-        private const val FRAME_LEASE_MS = 3_000L
+        // must stay longer than page.js's 1 s frame throttle, or a burst could fall asleep midway
+        private const val FRAME_LEASE_MS = 2_000L
         private const val SOCKET_LEASE_MS = 15_000L
         private const val DELIVERY_LEASE_MS = 5_000L
         private const val RELOAD_LEASE_MS = 30_000L
@@ -485,6 +587,14 @@ class WaService : Service(), WebHost.Listener {
         private const val NETWORK_SETTLE_MS = 2_000L
         private val NETWORK_KICKS_MS = longArrayOf(12_000L, 45_000L)
         private const val RECREATE_DELAY_MS = 3_000L
+        private const val RENDERER_REPEAT_MS = 5 * 60_000L
+        private const val RENDERER_MAX_DELAY_MS = 2 * 60_000L
+        private const val MEMORY_POLL_MS = 10_000L
+        private const val MEMORY_WAIT_MAX_MS = 3 * 60_000L
+        private const val MAX_LEASE_MS = 60_000L
+        private const val SHORT_WAIT_MS = 10_000L
+        private const val LEASE_SLACK_MS = 2_000L
+        private const val STALE_LEASE_MS = 10_000L
         private const val WATCHDOG_MS = 15 * 60_000L
         private const val PAGE_SILENT_MS = 10 * 60_000L
 

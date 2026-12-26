@@ -7,7 +7,9 @@ import android.content.MutableContextWrapper
 import android.net.Uri
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
-import android.provider.Settings
+import android.hardware.display.VirtualDisplay
+import android.hardware.display.VirtualDisplayConfig
+import android.media.ImageReader
 import android.view.Display
 import android.view.View
 import android.view.WindowManager
@@ -28,13 +30,18 @@ import android.webkit.WebViewClient
 import android.webkit.ConsoleMessage
 import android.graphics.Bitmap
 import androidx.webkit.JavaScriptReplyProxy
+import androidx.webkit.ServiceWorkerClientCompat
+import androidx.webkit.ServiceWorkerControllerCompat
 import androidx.webkit.UserAgentMetadata
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import lolz.planetofangels.whatspush.log.AppLog
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
 import java.security.SecureRandom
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 class WebHost(
     private val app: Context,
@@ -59,6 +66,12 @@ class WebHost(
         private set
 
     private var park: FrameLayout? = null
+
+    // requests per host since the last checkup; "blocked" counts media refused while hidden
+    private val requests = ConcurrentHashMap<String, AtomicInteger>()
+    private val blocked = ConcurrentHashMap<String, AtomicInteger>()
+    @Volatile private var hiddenForRequests = true
+    private var serviceWorkerClientSet = false
 
     val supported: Boolean
         get() = WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER) &&
@@ -102,6 +115,7 @@ class WebHost(
         }
         WebViewCompat.addDocumentStartJavaScript(wv, pageScript(), setOf(ORIGIN))
 
+        installServiceWorkerClient()
         wv.webViewClient = Client()
         wv.webChromeClient = Chrome()
         layoutOffscreen(wv)
@@ -139,12 +153,14 @@ class WebHost(
         container.addView(wv, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         wv.settings.blockNetworkImage = false
         shown = true
+        hiddenForRequests = false
         post(JSONObject().put("t", "visible").put("v", true))
     }
 
     fun hide() {
         val wv = webView ?: return
         shown = false
+        hiddenForRequests = true
         post(JSONObject().put("t", "visible").put("v", false))
         (wv.parent as? ViewGroup)?.removeView(wv)
         contextHolder.baseContext = app
@@ -153,24 +169,47 @@ class WebHost(
         parkInWindow(wv)
     }
 
-    // outside a window chromium redraws every vsync, and onPause would freeze the page's timers
+    // outside a window chromium redraws every vsync, and onPause would freeze the page's timers.
+    // The page sits in a window on a private virtual display: no permission, no system notice,
+    // and the display refreshes once a second so the frame loop stays cheap.
+    private var parkDisplay: VirtualDisplay? = null
+    private var parkReader: ImageReader? = null
+
+    private fun parkDisplay(): Display? {
+        parkDisplay?.let { return it.display }
+        return runCatching {
+            val reader = ImageReader.newInstance(PARK_SIZE, PARK_SIZE, PixelFormat.RGBA_8888, 2)
+            // nothing looks at the frames; drop them so the display never stalls
+            reader.setOnImageAvailableListener({ r -> r.acquireLatestImage()?.close() }, null)
+            val config = VirtualDisplayConfig.Builder("WA Push", PARK_SIZE, PARK_SIZE, PARK_DPI)
+                .setSurface(reader.surface)
+                .setRequestedRefreshRate(PARK_HZ)
+                .build()
+            val vd = app.getSystemService(DisplayManager::class.java).createVirtualDisplay(config, null, null)
+                ?: error("no virtual display")
+            parkReader = reader
+            parkDisplay = vd
+            vd.display
+        }.onFailure { AppLog.warn("Can't create the page's display: ${it::class.java.simpleName}") }.getOrNull()
+    }
+
     private fun parkInWindow(wv: WebView) {
-        if (park != null || !Settings.canDrawOverlays(app)) return
+        if (park != null) return
         runCatching {
-            val display = app.getSystemService(DisplayManager::class.java).getDisplay(Display.DEFAULT_DISPLAY)
-            val windowContext = app.createWindowContext(display, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, null)
+            val display = parkDisplay() ?: error("no display")
+            val type = WindowManager.LayoutParams.TYPE_PRIVATE_PRESENTATION
+            val windowContext = app.createWindowContext(display, type, null)
             val holder = ParkLayout(windowContext)
             holder.addView(wv)
             val params = WindowManager.LayoutParams(
                 1, 1,
-                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                type,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                     WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
                     WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                 PixelFormat.TRANSLUCENT,
             ).apply {
                 gravity = android.view.Gravity.TOP or android.view.Gravity.START
-                alpha = 0f
                 title = "WA Push"
             }
             windowContext.getSystemService(WindowManager::class.java).addView(holder, params)
@@ -184,7 +223,7 @@ class WebHost(
 
     fun repark() {
         val wv = webView ?: return
-        if (shown || park != null || !Settings.canDrawOverlays(app)) return
+        if (shown || park != null) return
         (wv.parent as? ViewGroup)?.removeView(wv)
         parkInWindow(wv)
         if (park != null) AppLog.info("Page moved to its window")
@@ -211,6 +250,47 @@ class WebHost(
         override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
             for (i in 0 until childCount) getChildAt(i).layout(0, 0, OFFSCREEN_W, OFFSCREEN_H)
         }
+    }
+
+    /** Counts the request; refuses media downloads while nobody is looking at the page. */
+    private fun intercept(request: WebResourceRequest): WebResourceResponse? {
+        val host = request.url.host ?: return null
+        requests.getOrPut(host) { AtomicInteger() }.incrementAndGet()
+        if (!hiddenForRequests || !isMediaHost(host)) return null
+        blocked.getOrPut(host) { AtomicInteger() }.incrementAndGet()
+        return WebResourceResponse(
+            "text/plain", "utf-8", 404, "Not Found",
+            mapOf("Access-Control-Allow-Origin" to ORIGIN, "Cache-Control" to "no-store"),
+            ByteArrayInputStream(ByteArray(0)),
+        )
+    }
+
+    /** "host n (m blocked)" for the busiest hosts since the last call, or null if there were none. */
+    fun takeRequestStats(): String? {
+        if (requests.isEmpty()) return null
+        val snapshot = requests.entries.map { it.key to it.value.getAndSet(0) }.filter { it.second > 0 }
+        val blockedNow = blocked.entries.associate { it.key to it.value.getAndSet(0) }
+        requests.clear()
+        blocked.clear()
+        if (snapshot.isEmpty()) return null
+        return snapshot.sortedByDescending { it.second }.take(8).joinToString(", ") { (host, n) ->
+            val b = blockedNow[host] ?: 0
+            if (b > 0) "$host $n ($b blocked)" else "$host $n"
+        }
+    }
+
+    private fun installServiceWorkerClient() {
+        if (serviceWorkerClientSet) return
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.SERVICE_WORKER_BASIC_USAGE) ||
+            !WebViewFeature.isFeatureSupported(WebViewFeature.SERVICE_WORKER_SHOULD_INTERCEPT_REQUEST)
+        ) return
+        runCatching {
+            ServiceWorkerControllerCompat.getInstance().setServiceWorkerClient(object : ServiceWorkerClientCompat() {
+                override fun shouldInterceptRequest(request: WebResourceRequest): WebResourceResponse? =
+                    intercept(request)
+            })
+            serviceWorkerClientSet = true
+        }.onFailure { AppLog.warn("Can't watch service worker requests: ${it::class.java.simpleName}") }
     }
 
     private fun post(msg: JSONObject) {
@@ -267,6 +347,9 @@ class WebHost(
     }
 
     private inner class Client : WebViewClient() {
+        override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? =
+            intercept(request)
+
         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
             val uri = request.url
             if (uri.scheme == "https" && uri.host == HOST) return false
@@ -327,6 +410,16 @@ class WebHost(
         const val URL = "https://web.whatsapp.com/"
         private const val OFFSCREEN_W = 1280
         private const val OFFSCREEN_H = 800
+        private const val PARK_SIZE = 16
+        private const val PARK_DPI = 160
+        private const val PARK_HZ = 1f
+
+        /** WhatsApp's media servers: photos, videos, voice notes, stickers, statuses, profile pictures. */
+        fun isMediaHost(host: String): Boolean {
+            val h = host.lowercase()
+            if (!h.endsWith(".whatsapp.net")) return false
+            return h.startsWith("mmg.") || h.startsWith("pps.") || h.startsWith("media")
+        }
 
         private fun randomName(): String {
             val chars = "abcdefghijklmnopqrstuvwxyz"
